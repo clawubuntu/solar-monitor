@@ -1,0 +1,12 @@
+# local deployment config (contains credentials)
+deploy/pi-config.env
+.env
+
+# runtime state
+database/
+src/database/
+*.db
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/

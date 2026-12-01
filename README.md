@@ -226,6 +226,10 @@ real register map to make it routable.
 
 ## Quick Start
 
+> **Deploying to a Pi from an OS image?** Follow
+> [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — offline image customization,
+> unattended first boot, and idempotent install/update/backup/health tooling.
+
 ```bash
 # Clone repository
 git clone https://github.com/clawubuntu/solar-monitor.git

@@ -1,0 +1,22 @@
+# Stable, predictable names for USB-RS485 adapters.
+# Copy to /etc/udev/rules.d/99-solar-monitor.rules (install.sh does this) and
+# fill in YOUR adapters' details, then run:  udevadm control --reload && udevadm trigger
+#
+# Find your adapter's attributes with:
+#   udevadm info -a -n /dev/ttyUSB0 | grep -E 'idVendor|idProduct|serial|manufacturer'
+#
+# CH340-based adapters (the common USB-RS485 dongle): 1a86/7523
+# FTDI: 0403/6001   CP210x: 10c4/ea60   Prolific: 067b/2303
+#
+# --- Option A: by USB serial number (best — survives re-plugging and renumbering)
+#SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", ATTRS{serial}=="A1B2C3", SYMLINK+="solar-eg4"
+#SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", ATTRS{serial}=="D4E5F6", SYMLINK+="solar-sungold"
+#SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", ATTRS{serial}=="789ABC", SYMLINK+="solar-jk-batteries"
+#
+# --- Option B: by physical USB port (stable if each adapter has a fixed socket)
+KERNEL=="ttyUSB[0-9]*", KERNELS=="1-1.2", SYMLINK+="solar-eg4"
+KERNEL=="ttyUSB[0-9]*", KERNELS=="1-1.3", SYMLINK+="solar-sungold"
+KERNEL=="ttyUSB[0-9]*", KERNELS=="1-1.4", SYMLINK+="solar-jk-batteries"
+#
+# Then register ports by symlink name (POST /api/ports {"device": "/dev/solar-eg4", ...})
+# or let auto-discovery find them — symlinks persist through reboot either way.

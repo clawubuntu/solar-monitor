@@ -1,0 +1,7 @@
+[Unit]
+Description=Solar Monitor nightly backup
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash /home/pi/solar-monitor/deploy/backup.sh
+Nice=10
