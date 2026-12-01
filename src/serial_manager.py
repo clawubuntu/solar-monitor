@@ -57,6 +57,7 @@ class SerialPort:
     timeout: float = 1.0
     protocol: ProtocolType = ProtocolType.MODBUS_RTU
     inverter_type: str = "generic"
+    slave_id: Optional[int] = None      # per-port override; None = profile default
     name: str = ""
     is_open: bool = False
     last_read: float = 0
@@ -303,6 +304,7 @@ class SerialPortManager:
         reg_map = profile.get_register_map()
         blocks = self._get_read_blocks(port)
         poll_interval = float(getattr(profile, "poll_interval", 5.0))
+        slave_id = port.slave_id if port.slave_id else profile.slave_id
         consecutive_errors = 0
         max_consecutive_errors = 10
         
@@ -313,10 +315,10 @@ class SerialPortManager:
                 try:
                     if fc == 0x03:
                         req = ModbusRTU.build_read_holding_registers(
-                            profile.slave_id, start, count)
+                            slave_id, start, count)
                     else:
                         req = ModbusRTU.build_read_input_registers(
-                            profile.slave_id, start, count)
+                            slave_id, start, count)
                     
                     if device.startswith("sim://"):
                         sim = self._simulators.get(device)

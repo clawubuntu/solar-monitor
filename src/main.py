@@ -29,6 +29,9 @@ import inverter_profiles  # noqa: F401  (registers EG4/Sungold profiles)
 from database import SolarDatabase
 from automations import AutomationEngine, AutomationRule
 from mqtt_bridge import MqttBridge
+from discovery import (
+    DiscoveryEngine, DiscoveryResult, find_unprobed_ports,
+)
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -36,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 # Configuration
 ENABLE_WRITES = os.environ.get("ENABLE_WRITES", "false").lower() == "true"
+AUTO_DISCOVER = os.environ.get("AUTO_DISCOVER", "true").lower() == "true"
 
 # Initialize components
 serial_manager = SerialPortManager()
@@ -112,6 +116,10 @@ async def lifespan(app: FastAPI):
     
     # Start reading task
     asyncio.create_task(read_all_ports())
+    
+    # Probe unconfigured serial ports and auto-route anything talking
+    if AUTO_DISCOVER:
+        asyncio.create_task(startup_auto_discovery())
     
     yield
     
@@ -362,7 +370,100 @@ async def remove_automation(rule_id: int):
     db.log_audit("automation_removed", None, f"Rule ID: {rule_id}")
     return {"status": "ok"}
 
-# WebSocket endpoint for live data
+# ─── Discovery ────────────────────────────────────────────────────────
+
+discovery_engine = DiscoveryEngine()
+_last_discovery: List[Dict] = []
+
+async def register_discovered(res: DiscoveryResult) -> bool:
+    """Auto-route a discovery result: register the port, persist it, poll it."""
+    if not res.identified or res.device in serial_manager.ports:
+        return False
+    port = SerialPort(
+        device=res.device,
+        name=f"{res.identified}_{os.path.basename(res.device)}",
+        baudrate=res.baudrate,
+        parity=res.parity,
+        stopbits=res.stopbits,
+        protocol=ProtocolType.MODBUS_RTU,
+        inverter_type=res.identified,
+        slave_id=res.slave_id if res.slave_id else None,
+    )
+    if not serial_manager.add_port(port):
+        return False
+    db.save_port_config({
+        "device": port.device,
+        "name": port.name,
+        "baudrate": port.baudrate,
+        "parity": port.parity,
+        "stopbits": port.stopbits,
+        "protocol": port.protocol.value,
+        "inverter_type": port.inverter_type,
+        "slave_id": port.slave_id,
+        "device_fingerprint": port.device_fingerprint,
+        "max_stale_seconds": port.max_stale_seconds,
+    })
+    db.log_audit("discovery_routed", port.device,
+                 f"{res.identified} @ {res.baudrate} baud, slave {res.slave_id} "
+                 f"(confidence {res.confidence:.2f})")
+    serial_manager.open_port(port.device)
+    if serial_manager._running and port.device not in serial_manager._tasks:
+        asyncio.create_task(serial_manager.read_port(port.device, on_reading))
+    return True
+
+async def run_discovery(devices: List[str]) -> List[Dict]:
+    """Probe devices (blocking serial I/O -> thread pool) and auto-route hits."""
+    global _last_discovery
+    results = []
+    for device in devices:
+        res = await asyncio.to_thread(discovery_engine.discover, device)
+        routed = False
+        if res.identified:
+            routed = await register_discovered(res)
+        res.auto_route = routed
+        db.log_audit("discovery_probe", device,
+                     f"{res.identified or 'unknown'} ({res.confidence:.2f})")
+        logger.info(f"Discovery {device}: {res.identified or 'UNKNOWN'} "
+                    f"confidence={res.confidence:.2f} routed={routed}")
+        results.append(res.to_dict())
+    _last_discovery = results
+    return results
+
+async def startup_auto_discovery():
+    """Find and probe unconfigured serial ports once at boot."""
+    try:
+        candidates = [p["device"] for p in find_unprobed_ports(serial_manager)]
+        if not candidates:
+            return
+        logger.info(f"Auto-discovery: probing {candidates}")
+        await run_discovery(candidates)
+    except Exception as e:
+        logger.error(f"Auto-discovery failed: {e}")
+
+@app.post("/api/discover")
+async def discover_ports(config: Optional[Dict] = None):
+    """Probe serial ports for talking devices and auto-route them.
+    Body (all optional): {"device": "/dev/ttyUSB3", "all_unprobed": true}"""
+    config = config or {}
+    devices = []
+    if config.get("device"):
+        devices = [config["device"]]
+    else:
+        devices = [p["device"] for p in find_unprobed_ports(serial_manager)]
+        if not devices and config.get("include_configured"):
+            devices = list(serial_manager.ports.keys())
+    if not devices:
+        return {"status": "ok", "results": [],
+                "message": "No unconfigured serial ports found"}
+    results = await run_discovery(devices)
+    return {"status": "ok", "results": results}
+
+@app.get("/api/discovery/last")
+async def last_discovery():
+    """Results of the last discovery run (including startup auto-discovery)."""
+    return {"results": _last_discovery}
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await ws_manager.connect(websocket)

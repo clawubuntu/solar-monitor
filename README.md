@@ -179,12 +179,48 @@ Battery 1 (Master)          Battery 2 (Slave)
 
 | Endpoint | Description |
 |----------|-------------|
+| `POST /api/discover` | Probe serial ports for talking devices; auto-routes hits |
+| `GET /api/discovery/last` | Results of the last discovery run (incl. startup auto-scan) |
 | `GET /api/ports` | List configured and available ports |
 | `POST /api/ports` | Add a new port |
 | `POST /api/ports/{device}/open` | Open a port for reading |
 | `GET /api/readings` | Get latest readings |
 | `GET /api/stats` | Get system statistics |
 | `GET /` | Web dashboard |
+
+---
+
+## Device Discovery (auto-detect + auto-route)
+
+Plug in a serial device and the platform figures out what it is:
+
+1. **Passive listen** at each candidate baud (catches broadcast chatter).
+2. **JK 5AA5 trigger** — recognizes the 300-byte JK-BMS protocol.
+3. **Modbus slave sweep** (IDs 1-16, FC 0x03 + 0x04) — exceptions count as "alive".
+4. **Deep probe** at signature register windows, then **semantic scoring**
+   (SOC 0-100, 48V battery ranges, 45-65 Hz, 3.0-3.7V LiFePO4 cells).
+5. Best signature ≥ 0.60 → the port is **registered with the right profile,
+   baud, and slave ID and starts polling immediately** (MQTT/HA included).
+
+Unknown-but-talking devices are never guessed into a wrong route: they are
+**fingerprinted** (frame delimiters like 55AA/5AA5/A501, JK 300-byte frame
+with valid sum8) and their raw frames are kept in
+`GET /api/discovery/last` so a profile can be written later.
+
+Runs automatically at startup for unconfigured serial ports
+(`AUTO_DISCOVER=true`, default) or on demand:
+
+```bash
+curl -X POST http://<pi>:8000/api/discover -d '{}' -H 'Content-Type: application/json'
+curl -X POST http://<pi>:8000/api/discover -d '{"device": "/dev/ttyUSB3"}' -H 'Content-Type: application/json'
+```
+
+Currently identified automatically: EG4 6000XP, Sungold/SRNE ASF 10K,
+JK-BMS (5AA5), JK-PB (Modbus). The ambiguous 48V BMS family
+(PACE/Pylontech/Growatt/EG4 BMS/Ruixu/Seplos all answer at 0x0100 with
+similar layouts) is detected but flagged instead of routed — capture its
+frames via discovery, then extend `src/discovery.py` signatures with the
+real register map to make it routable.
 
 ---
 

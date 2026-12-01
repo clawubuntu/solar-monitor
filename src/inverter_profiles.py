@@ -200,6 +200,32 @@ INVERTER_PROFILES["sungold_sph_10k"] = _mk(
     registers=_SRNE_REGISTERS, read_blocks=_SRNE_READ_BLOCKS,
     poll_interval=5.0, post_decode=_srne_post_decode)
 
+# Upgrade the stock "jk_pb" entry from cells-only to the fuller JK-PB
+# Modbus register set (0x1200 cells + 0x1290 pack telemetry, per the
+# reverse-engineered map in battery_profiles.py) so discovery can route
+# JK-PB batteries speaking standard Modbus RTU.
+INVERTER_PROFILES["jk_pb"] = _mk(
+    name="JK-PB (Modbus RTU)", manufacturer="JK", baudrate=9600, slave_id=1,
+    registers=[
+        ModbusRegister(0x1200 + i, f"cell_{i+1:02d}_v", "V", scale=0.001,
+                       category="battery", description=f"Cell {i+1} voltage")
+        for i in range(16)
+    ] + [
+        ModbusRegister(0x1290, "voltage", "V", scale=0.001, category="battery",
+                       description="Pack voltage"),
+        ModbusRegister(0x1294, "current", "A", scale=0.001, category="battery",
+                       description="Pack current"),
+        ModbusRegister(0x12A6, "soc", "%", scale=1, category="battery",
+                       min_value=0, max_value=100),
+        ModbusRegister(0x12A0, "temp1", "°C", scale=0.1, category="battery"),
+        ModbusRegister(0x12A1, "temp2", "°C", scale=0.1, category="battery"),
+    ],
+    read_blocks=[
+        (0x03, 0x1200, 0x10),
+        (0x03, 0x1290, 0x18),      # covers 0x1290..0x12A7 incl. soc/temp
+    ],
+    poll_interval=5.0)
+
 
 def get_registered_names() -> List[str]:
     return list(INVERTER_PROFILES.keys())
