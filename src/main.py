@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 # Configuration
 ENABLE_WRITES = os.environ.get("ENABLE_WRITES", "false").lower() == "true"
 AUTO_DISCOVER = os.environ.get("AUTO_DISCOVER", "true").lower() == "true"
+_STARTED_AT = time.time()
 
 # Initialize components
 serial_manager = SerialPortManager()
@@ -464,6 +465,37 @@ async def last_discovery():
     return {"results": _last_discovery}
 
 
+@app.get("/api/health")
+async def health():
+    """Liveness + freshness summary for watchdogs and deploy/healthcheck.sh."""
+    ports = serial_manager.get_port_status()
+    by = lambda h: [p for p in ports if p["health"] == h]   # noqa: E731
+    err, stale, healthy = by("error"), by("stale"), by("healthy")
+    now = time.time()
+    freshest = max((p["last_valid_read"] for p in ports if p["last_valid_read"]),
+                   default=0.0)
+    status = "ok"
+    if err:
+        status = "degraded"
+    elif ports and not healthy:
+        status = "degraded"
+    return {
+        "status": status,
+        "mqtt_enabled": mqtt_bridge.enabled,
+        "auto_discover": AUTO_DISCOVER,
+        "writes_enabled": ENABLE_WRITES,
+        "ports": {
+            "total": len(ports),
+            "healthy": len(healthy),
+            "stale": len(stale),
+            "error": len(err),
+        },
+        "failing_ports": [p["name"] for p in err],
+        "seconds_since_reading": round(now - freshest, 1) if freshest else None,
+        "uptime_seconds": round(now - _STARTED_AT, 1),
+    }
+
+# WebSocket endpoint for live data
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await ws_manager.connect(websocket)
