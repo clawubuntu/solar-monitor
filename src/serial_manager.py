@@ -17,6 +17,7 @@ from enum import Enum
 from pathlib import Path
 
 from modbus_handler import ModbusRTU, get_profile, InverterProfile, InverterSimulator
+import inverter_profiles  # noqa: F401  (registers EG4 6000XP + Sungold SRNE profiles)
 from jk_bms_handler import (
     build_query as jk_build_query,
     parse_frame as jk_parse_frame,
@@ -125,6 +126,11 @@ class SerialPortManager:
                         device_fingerprint=p.get("device_fingerprint", ""),
                         max_stale_seconds=p.get("max_stale_seconds", 30.0),
                     )
+                    if port.device.startswith("sim://"):
+                        # Simulated ports are always "connected"; without this
+                        # a restored sim port would stay closed and never poll
+                        port.is_open = True
+                        port.health = DeviceHealth.DISCONNECTED
                     self.ports[port.device] = port
                 logger.info(f"Loaded {len(self.ports)} port configs")
             except Exception as e:
@@ -240,9 +246,153 @@ class SerialPortManager:
             await self._read_jk_bms(device, callback)
             return
         
-        # ... (standard modbus reading code)
+        await self._read_modbus(device, callback)
+
+    def _get_read_blocks(self, port: SerialPort):
+        """Read blocks for a port's profile: explicit blocks if the profile
+        defines them, else contiguous runs of its defined registers."""
+        profile = get_profile(port.inverter_type)
+        blocks = getattr(profile, "read_blocks", None)
+        if blocks:
+            return list(blocks)
+        addrs = sorted(r.address for r in profile.registers)
+        if not addrs:
+            return [(0x03, 0, 1)]
+        runs = []
+        start = prev = addrs[0]
+        for a in addrs[1:]:
+            if a == prev + 1:
+                prev = a
+                continue
+            runs.append((0x03, start, prev - start + 1))
+            start = prev = a
+        runs.append((0x03, start, prev - start + 1))
+        return runs
+
+    async def _modbus_transact(self, port: SerialPort, request: bytes,
+                               expected_count: int) -> Optional[bytes]:
+        """Write a Modbus RTU request and read one full response frame."""
+        expected_len = 5 + expected_count * 2
+        conn = port.serial_conn
+        if conn is None or not conn.is_open:
+            return None
+        try:
+            conn.reset_input_buffer()
+            conn.write(request)
+        except Exception as e:
+            logger.debug(f"Serial write failed on {port.device}: {e}")
+            return None
+        buf = b""
+        deadline = time.time() + 1.5
+        while time.time() < deadline:
+            if conn.in_waiting > 0:
+                buf += conn.read(conn.in_waiting)
+                # Exception responses are exactly 5 bytes
+                if len(buf) >= 5 and (buf[1] & 0x80):
+                    return buf[:5]
+                if len(buf) >= expected_len:
+                    return buf[:expected_len]
+            await asyncio.sleep(0.01)
+        return buf if buf else None
+
+    async def _read_modbus(self, device: str, callback: Optional[Callable] = None):
+        """Poll a Modbus RTU device (inverter or BMS) by walking the
+        profile's read blocks and decoding the responses."""
+        port = self.ports[device]
+        profile = get_profile(port.inverter_type)
+        reg_map = profile.get_register_map()
+        blocks = self._get_read_blocks(port)
+        poll_interval = float(getattr(profile, "poll_interval", 5.0))
+        consecutive_errors = 0
+        max_consecutive_errors = 10
+        
         while self._running and port.is_open:
-            await asyncio.sleep(1)
+            metrics = {}
+            errors = []
+            for fc, start, count in blocks:
+                try:
+                    if fc == 0x03:
+                        req = ModbusRTU.build_read_holding_registers(
+                            profile.slave_id, start, count)
+                    else:
+                        req = ModbusRTU.build_read_input_registers(
+                            profile.slave_id, start, count)
+                    
+                    if device.startswith("sim://"):
+                        sim = self._simulators.get(device)
+                        if sim is None:
+                            return
+                        sim.update()
+                        resp = sim.handle_request(req)
+                    else:
+                        if not port.serial_conn or not port.serial_conn.is_open:
+                            if not self.open_port(device):
+                                errors.append("port closed")
+                                break
+                        resp = await self._modbus_transact(port, req, count)
+                    
+                    if not resp:
+                        errors.append(f"no response @0x{start:04X}")
+                        continue
+                    parsed = ModbusRTU.parse_response(resp)
+                    if not parsed or parsed.get("error"):
+                        errors.append(f"bad frame @0x{start:04X}")
+                        continue
+                    metrics.update(ModbusRTU.decode_registers(
+                        parsed["registers"], reg_map, start))
+                except Exception as e:
+                    errors.append(f"{type(e).__name__}: {e}")
+            
+            valid = bool(metrics) and len(errors) < len(blocks)
+            error_msg = "; ".join(errors[:3])
+            
+            # Profile-level derived metrics (packed registers, totals)
+            if valid:
+                post = getattr(profile, "post_decode", None)
+                if post:
+                    try:
+                        metrics = post(metrics)
+                    except Exception as e:
+                        valid = False
+                        error_msg = f"post_decode failed: {e}"
+            
+            # Reject NaN/Inf values
+            if valid:
+                for key, value in metrics.items():
+                    if isinstance(value, float) and (value != value or value in (float('inf'), float('-inf'))):
+                        valid = False
+                        error_msg = f"Invalid value for {key}"
+                        break
+            
+            if valid:
+                port.last_valid_read = time.time()
+                port.health = DeviceHealth.HEALTHY
+                consecutive_errors = 0
+            else:
+                port.error_count += 1
+                consecutive_errors += 1
+                if consecutive_errors >= max_consecutive_errors:
+                    port.health = DeviceHealth.ERROR
+            
+            port.last_read = time.time()
+            port.total_reads += 1
+            
+            reading = InverterReading(
+                timestamp=time.time(),
+                port_name=port.name,
+                device_id=port.device_fingerprint,
+                device_type=port.inverter_type,
+                metrics=metrics if valid else {},
+                raw_data=b"",
+                valid=valid,
+                error=error_msg,
+                health=port.health,
+            )
+            self._add_reading(reading)
+            if callback:
+                await callback(reading)
+            
+            await asyncio.sleep(poll_interval if valid else 2.0)
 
     async def _read_jk_bms(self, device: str, callback: Optional[Callable] = None):
         port = self.ports[device]

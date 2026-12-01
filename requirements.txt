@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+pyserial
+sqlalchemy
+aiosqlite
+jinja2
+python-multipart
+aiofiles
+paho-mqtt

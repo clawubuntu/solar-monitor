@@ -25,8 +25,10 @@ import uvicorn
 
 from serial_manager import SerialPortManager, SerialPort, ProtocolType, InverterReading, DeviceHealth
 from modbus_handler import ModbusRTU, INVERTER_PROFILES, get_profile, InverterSimulator
+import inverter_profiles  # noqa: F401  (registers EG4/Sungold profiles)
 from database import SolarDatabase
 from automations import AutomationEngine, AutomationRule
+from mqtt_bridge import MqttBridge
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -39,6 +41,7 @@ ENABLE_WRITES = os.environ.get("ENABLE_WRITES", "false").lower() == "true"
 serial_manager = SerialPortManager()
 db = SolarDatabase()
 automation_engine = AutomationEngine()
+mqtt_bridge = MqttBridge()
 
 # Register automation action handler
 def handle_automation_action(action: Dict):
@@ -101,12 +104,19 @@ async def lifespan(app: FastAPI):
     logger.info(f"Equipment writes enabled: {ENABLE_WRITES}")
     logger.info(f"Loaded {len(configs)} port configs")
     
+    # Start MQTT bridge (no-op if MQTT_HOST is unset)
+    if mqtt_bridge.start():
+        logger.info(f"MQTT bridge publishing to {mqtt_bridge.host}:{mqtt_bridge.port} (base topic: {mqtt_bridge.base})")
+    else:
+        logger.info("MQTT disabled (set MQTT_HOST in the environment to enable)")
+    
     # Start reading task
     asyncio.create_task(read_all_ports())
     
     yield
     
     # Cleanup
+    mqtt_bridge.stop()
     await serial_manager.stop()
 
 app = FastAPI(title="Solar Monitor", version="1.0.0", lifespan=lifespan)
@@ -391,6 +401,15 @@ async def on_reading(reading: InverterReading):
         "error": reading.error,
         "health": reading.health.value
     })
+    
+    # Publish to MQTT / Home Assistant (no-op if bridge disabled)
+    if reading.valid:
+        mqtt_bridge.publish_reading(
+            port_name=reading.port_name,
+            device_type=reading.device_type,
+            device_id=reading.device_id,
+            metrics=reading.metrics,
+        )
     
     # Evaluate automations (only with valid data)
     if reading.valid:
