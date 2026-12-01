@@ -9,7 +9,7 @@ import struct
 import time
 import random
 import asyncio
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 from dataclasses import dataclass
 from enum import Enum
 
@@ -44,6 +44,12 @@ class InverterProfile:
     baudrate: int
     slave_id: int
     registers: List[ModbusRegister]
+    # Phase 2 poller metadata (optional so existing profiles stay valid):
+    # read_blocks: [(function_code, start_addr, register_count), ...]
+    read_blocks: Optional[List[Tuple[int, int, int]]] = None
+    poll_interval: float = 5.0
+    # Optional metric transform applied after decode (packed regs, derived values)
+    post_decode: Optional[Callable[[Dict[str, float]], Dict[str, float]]] = None
     
     def get_register_map(self) -> Dict[int, ModbusRegister]:
         """Get register map indexed by address."""
@@ -300,7 +306,7 @@ class InverterSimulator:
             byte_count = len(values) * 2
             response = struct.pack(">BBB", slave_id, function_code, byte_count)
             for v in values:
-                response += struct.pack(">H", v)
+                response += struct.pack(">H", v & 0xFFFF)
             response += ModbusRTU.calculate_crc(response)
             return response
         
@@ -317,7 +323,7 @@ class InverterSimulator:
             byte_count = len(values) * 2
             response = struct.pack(">BBB", slave_id, function_code, byte_count)
             for v in values:
-                response += struct.pack(">H", v)
+                response += struct.pack(">H", v & 0xFFFF)
             response += ModbusRTU.calculate_crc(response)
             return response
         

@@ -1,0 +1,18 @@
+[Unit]
+Description=Solar Monitor - multi-serial solar/battery monitoring platform
+After=network.target mosquitto.service
+Wants=mosquitto.service
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/solar-monitor/src
+# MQTT bridge is enabled by MQTT_HOST; writes stay disabled (ENABLE_WRITES=false)
+EnvironmentFile=-/home/pi/solar-monitor/.env
+ExecStart=/home/pi/solar-monitor/venv/bin/python main.py
+Restart=always
+RestartSec=10
+# Serial ports need group access: usermod -aG dialout pi
+
+[Install]
+WantedBy=multi-user.target
